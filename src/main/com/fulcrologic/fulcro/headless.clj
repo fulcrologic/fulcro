@@ -50,70 +50,105 @@
 
 (declare render-component-to-element)
 
-(defn- render-children-with-index
-  "Render a sequence of children, tracking child indices for hook path computation."
+;; Hook state lives at a component's PATH, which follows React's identity rules. Every element and
+;; component on the way adds a segment `[type slot]`: `type` is the component's registry key or the
+;; element's tag, and `slot` is its place among its siblings as React sees it (see `dom/with-slots`):
+;; its key, else its index in its parent's source children, where a nil child still holds its index and
+;; a nested sequence (a `map` result, a `comp/fragment`) is one slot with its own scope inside. So keyed
+;; children keep their state through reorder/insert/delete, an unkeyed child keeps it when a sibling
+;; comes and goes, and a different type in the same slot starts fresh.
+
+(defn- node-type
+  "The React type of `x`: a component's registry key, an element's tag; nil for text and the rest."
+  [x]
+  (cond
+    (rc/component-instance? x) (rc/class->registry-key (:fulcro$class x))
+    (instance? com.fulcrologic.fulcro.dom_server.Element x) (:tag x)))
+
+(defn- slot-step
+  "The slot step of `x` at index `i` of its list: its React key as `[:key k]`, else `i`."
+  [x i]
+  (let [k (dom/react-key-of x)]
+    (if (some? k) [:key k] i)))
+
+(defn- segment
+  "The path segment of `x`: its type and its slot (recorded by `dom/with-slots`, else `[(slot-step x i)]`)."
+  [x i]
+  (when-let [t (node-type x)]
+    [t (or (::dom/slot (meta x)) [(slot-step x i)])]))
+
+(defn- child-path
+  "The path of `x` under the current one, given its path `segment` (nil = an only child)."
+  [x segment-of-x]
+  (conj (or hooks-ctx/*current-path* []) (or segment-of-x (segment x 0))))
+
+(defn- render-element-children
+  "Render the (already flattened) `children` of an Element, each at its own slot."
   [children]
-  (let [child-counter (atom -1)]
-    (mapv (fn [child]
-            (swap! child-counter inc)
-            (binding [hooks/*child-index* (atom @child-counter)]
-              (render-component-to-element child)))
-      children)))
+  (into [] (map-indexed (fn [i c] (render-component-to-element c (segment c i)))) children))
+
+(defn- render-slotted
+  "Render the nested vectors produced by `dom/with-slots`, keeping their shape."
+  [xs]
+  (mapv (fn [x] (if (sequential? x) (render-slotted x) (render-component-to-element x (segment x 0)))) xs))
+
+(defn- render-sequence
+  "Render a (possibly nested) sequence that stands in for a fragment, keeping its shape."
+  [xs]
+  (render-slotted (dom/with-slots xs [])))
 
 (defn- render-component-to-element
   "Recursively render a component instance to a dom-server Element tree.
    Must be called within a dynamic binding context for *app*, *parent*, *shared*.
-   When hooks are enabled, also tracks component paths for hook state management."
-  [x]
-  (cond
-    (nil? x) nil
+   When hooks are enabled, also tracks component paths for hook state management.
+   `segment-of-x` is `x`'s path segment among its siblings (nil = an only child)."
+  ([x] (render-component-to-element x nil))
+  ([x segment-of-x]
+   (cond
+     (nil? x) nil
 
-    (dom/element? x)
-    ;; It's already a dom-server Element, but recurse into children with index tracking
-    (update x :children render-children-with-index)
+     (instance? com.fulcrologic.fulcro.dom_server.Element x)
+     ;; An element is a step of the path too, so its children's state stays theirs
+     (binding [hooks-ctx/*current-path* (child-path x segment-of-x)]
+       (update x :children render-element-children))
 
-    (rc/component-instance? x)
-    ;; Render the component with hook context
-    (when-let [render (rc/component-options x :render)]
-      (let [;; Compute path for this component
-            child-idx    (when hooks/*child-index* @hooks/*child-index*)
-            react-key    (some-> x :props :fulcro$reactKey)
-            path-segment (if react-key
-                           [:key react-key]
-                           (or child-idx 0))
-            parent-path  (or hooks-ctx/*current-path* [])
-            new-path     (conj parent-path path-segment)]
-        ;; Render with hook context bindings
-        (binding [hooks-ctx/*current-path* new-path
-                  hooks/*hook-index*       (atom 0)
-                  hooks/*child-index*      (atom -1)]
-          ;; Record this path as rendered (for cleanup tracking)
-          (hooks/record-rendered-path! new-path)
-          (let [output (render x)]
-            ;; Mark component as mounted after first successful render
-            (hooks/mark-mounted! new-path)
-            (cond
-              (nil? output) nil
-              (vector? output) (render-children-with-index output)
-              :else (render-component-to-element output))))))
+     (rc/component-instance? x)
+     ;; Render the component with hook context
+     (when-let [render (rc/component-options x :render)]
+       (let [new-path (child-path x segment-of-x)]
+         ;; Render with hook context bindings
+         (binding [hooks-ctx/*current-path* new-path
+                   hooks/*hook-index*       (atom 0)
+                   hooks/*child-index*      (atom -1)]
+           ;; Record this path as rendered (for cleanup tracking)
+           (hooks/record-rendered-path! new-path)
+           (let [output (render x)]
+             ;; Mark component as mounted after first successful render
+             (hooks/mark-mounted! new-path)
+             (cond
+               (nil? output) nil
+               ;; A vector (or seq) from render is a fragment
+               (sequential? output) (render-sequence output)
+               :else (render-component-to-element output))))))
 
-    (vector? x)
-    (render-children-with-index x)
+     (sequential? x)
+     (render-sequence x)
 
-    ;; Pass through valid dom-server record types unchanged
-    (instance? com.fulcrologic.fulcro.dom_server.Text x) x
-    (instance? com.fulcrologic.fulcro.dom_server.ReactText x) x
-    (instance? com.fulcrologic.fulcro.dom_server.ReactEmpty x) x
-    (instance? com.fulcrologic.fulcro.dom_server.ReactFragment x)
-    (update x :elements render-children-with-index)
+     ;; Pass through valid dom-server record types unchanged
+     (instance? com.fulcrologic.fulcro.dom_server.Text x) x
+     (instance? com.fulcrologic.fulcro.dom_server.ReactText x) x
+     (instance? com.fulcrologic.fulcro.dom_server.ReactEmpty x) x
+     (instance? com.fulcrologic.fulcro.dom_server.ReactFragment x)
+     (update x :elements render-sequence)
+     (dom/element? x) x
 
-    ;; Strings and numbers should be wrapped in Text
-    (or (string? x) (number? x))
-    (dom/text-node (str x))
+     ;; Strings and numbers should be wrapped in Text
+     (or (string? x) (number? x))
+     (dom/text-node (str x))
 
-    :else
-    (throw (ex-info "Invalid element in render tree. A component render function returned an invalid type."
-             {:type (type x) :value x}))))
+     :else
+     (throw (ex-info "Invalid element in render tree. A component render function returned an invalid type."
+              {:type (type x) :value x})))))
 
 (defn- render-app-tree
   "Render the app's root component to a dom-server Element tree.
@@ -166,7 +201,7 @@
         rendered  (try
                     (render-app-tree app)
                     (catch Exception e
-                      (log/trace e "Could not render tree (root component may not have render fn)")
+                      (log/error e "Rendering the app tree failed; this frame's :rendered is nil.")
                       nil))]
     {:state     state-map
      :tree      tree
@@ -185,13 +220,34 @@
             (subvec new-frames 0 max-frames)
             new-frames))))))
 
+(declare last-frame)
+
+(def ^:private max-render-passes
+  "How many renders a single render request may cascade into (like React's update depth limit)."
+  50)
+
 (defn- frame-capturing-render
   "A render function that captures frames to history.
-   This replaces the optimized-render! algorithm."
+   This replaces the optimized-render! algorithm.
+
+   Like React, a render requested while one is in progress (by a hook setter or a transaction run from an
+   effect) is deferred: the in-progress render finishes, runs its effects, and then renders again."
   [app options]
-  (let [frame (capture-frame app)]
-    (add-frame! app frame)
-    frame))
+  (if hooks/*render-requested*
+    (do
+      (reset! hooks/*render-requested* true)
+      (last-frame app))
+    (loop [pass 1]
+      (let [requested (atom false)
+            frame     (binding [hooks/*render-requested* requested]
+                        (capture-frame app))]
+        (add-frame! app frame)
+        (cond
+          (not @requested) frame
+          (< pass max-render-passes) (recur (inc pass))
+          :else (do
+                  (log/error "Too many re-renders: effects keep requesting renders. Giving up after" max-render-passes "passes.")
+                  frame))))))
 
 ;; =============================================================================
 ;; Render History
@@ -304,11 +360,24 @@
          tree      (fdn/db->tree query (if ident
                                          (get-in state-map ident)
                                          state-map) state-map)]
-     (hic/rendered-tree->hiccup
-       (binding [comp/*app*    app
-                 comp/*parent* nil
-                 comp/*shared* (comp/shared app)]
-         (render-component-to-element (factory tree)))))))
+     ;; A side render: hooks get their state as usual, but effects do not run and the app's hook registry
+     ;; is restored afterwards, so the live app is left exactly as it was.
+     (let [runtime-atom (:com.fulcrologic.fulcro.application/runtime-atom app)
+           registry     (get @runtime-atom ::hooks/hook-registry)]
+       (try
+         (hic/rendered-tree->hiccup
+           (binding [comp/*app*               app
+                     comp/*parent*            nil
+                     comp/*shared*            (comp/shared app)
+                     hooks-ctx/*current-path* []
+                     hooks/*hook-index*       (atom 0)
+                     hooks/*child-index*      (atom -1)
+                     hooks/*pending-effects*  (atom [])
+                     hooks/*rendered-paths*   (atom #{})
+                     hooks/*render-requested* (atom false)]
+             (render-component-to-element (factory tree))))
+         (finally
+           (swap! runtime-atom assoc ::hooks/hook-registry registry)))))))
 
 ;; =============================================================================
 ;; Isolated Component Testing (without full app)
@@ -339,22 +408,33 @@
      ...)
    ```"
   [ctx component-instance]
-  (let [prev-paths (set (keys (hooks/get-context-hook-registry ctx)))]
-    (binding [comp/*app*               ctx
-              comp/*parent*            nil
-              comp/*shared*            (or (comp/shared ctx) {})
-              hooks-ctx/*current-path* []
-              hooks/*hook-index*       (atom 0)
-              hooks/*child-index*      (atom -1)
-              hooks/*pending-effects*  (atom [])
-              hooks/*rendered-paths*   (atom #{})]
-      (let [result        (render-component-to-element component-instance)
-            current-paths @hooks/*rendered-paths*]
-        ;; Clean up effects for unmounted components
-        (hooks/cleanup-unmounted-components! prev-paths current-paths)
-        ;; Run pending effects from this render
-        (hooks/run-pending-effects!)
-        result))))
+  ;; Like React, renders requested by setters called from effects wait until this render is complete, and
+  ;; then the component renders again (bounded like React's update depth).
+  (loop [pass 1]
+    (let [prev-paths (set (keys (hooks/get-context-hook-registry ctx)))
+          requested  (atom false)
+          result     (binding [comp/*app*               ctx
+                               comp/*parent*            nil
+                               comp/*shared*            (or (comp/shared ctx) {})
+                               hooks-ctx/*current-path* []
+                               hooks/*hook-index*       (atom 0)
+                               hooks/*child-index*      (atom -1)
+                               hooks/*pending-effects*  (atom [])
+                               hooks/*rendered-paths*   (atom #{})
+                               hooks/*render-requested* requested]
+                       (let [result        (render-component-to-element component-instance)
+                             current-paths @hooks/*rendered-paths*]
+                         ;; Clean up effects for unmounted components
+                         (hooks/cleanup-unmounted-components! prev-paths current-paths)
+                         ;; Run pending effects from this render
+                         (hooks/run-pending-effects!)
+                         result))]
+      (cond
+        (not @requested) result
+        (< pass max-render-passes) (recur (inc pass))
+        :else (do
+                (log/error "Too many re-renders: effects keep requesting renders. Giving up after" max-render-passes "passes.")
+                result)))))
 
 (defn render-component-hiccup
   "Convenience function: render a component instance and return hiccup directly.
@@ -446,7 +526,9 @@
   (let [ctx (:ctx mounted)]
     ;; Clear the render callback
     (hooks/set-render-callback! ctx nil)
-    ;; Clear all hooks (which would run effect cleanups in a full implementation)
+    ;; Run the effect cleanups of every component (nothing is rendered any more), then drop all hook state
+    (binding [comp/*app* ctx]
+      (hooks/cleanup-unmounted-components! (hooks/get-all-component-paths) #{}))
     (hooks/clear-context-hooks! ctx)
     (reset! (:hiccup-atom mounted) nil)))
 
@@ -783,13 +865,15 @@
   nil)
 
 (defn invoke-labeled-handler!
-  "Invoke an arbitrary handler on an input by ID.
-   Use this for handlers not covered by the convenience functions.
+  "Invoke an arbitrary handler on the input labelled by `label-pattern` in the most recent render frame.
+   The input is found like `type-into-labeled!` finds it (the first field whose label matches; a pattern
+   is a string, a regex, or a vector of patterns), and its `handler-key` handler is called with `event`.
+   Does nothing (and returns nil) when no labelled input or handler is found.
 
    Example:
    ```clojure
-   (invoke-handler! app \"my-element\" :onMouseEnter {})
-   (invoke-handler! app \"draggable\" :onDragStart {:dataTransfer ...})
+   (invoke-labeled-handler! app \"Nickname\" :onChange {:target {:value \"nick\"}})
+   (invoke-labeled-handler! app #\"(?i)email\" :onBlur {})
    ```"
   [app label-pattern handler-key event]
   (some-> (hiccup-frame app) (hic/find-nth-input-for-label label-pattern 0)

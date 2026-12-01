@@ -12,9 +12,11 @@
     [com.fulcrologic.fulcro.headless.timers :as timers]
     [com.fulcrologic.fulcro.mutations :refer [defmutation]]
     [com.fulcrologic.fulcro.raw.application :as rapp]
+    [com.fulcrologic.fulcro.react.hooks :as hooks]
     [com.fulcrologic.fulcro.routing.dynamic-routing :as dr]
     [com.fulcrologic.fulcro.ui-state-machines :as uism]
-    [fulcro-spec.core :refer [assertions behavior component specification]]))
+    [fulcro-spec.core :refer [assertions behavior component specification]]
+    [taoensso.timbre :as log]))
 
 (declare =>)
 
@@ -801,6 +803,16 @@
 ;; Tests: sync-remote
 ;; =============================================================================
 
+(defmutation fetch-item [_]
+  (remote [env] (com.fulcrologic.fulcro.mutations/returning env Item)))
+
+(defmutation record-remote-outcome [_]
+  (remote [_] true)
+  (ok-action [{:keys [state result]}]
+    (swap! state assoc :remote/outcome [:ok (:status-code result)]))
+  (error-action [{:keys [state result]}]
+    (swap! state assoc :remote/outcome [:error (:status-code result)])))
+
 (specification "sync-remote"
   (component "basic functionality"
     (behavior "calls handler with EQL and returns response"
@@ -883,15 +895,15 @@
 
 (specification "mock-remote"
   (component "map-based responses"
-    (behavior "returns canned responses by mutation symbol"
-      (let [remote (ctr/mock-remote
-                     {`set-complete {:result "mocked"}
-                      :default      {}})
-            app    (ct/build-test-app {:root-class Root
-                                       :remotes    {:remote remote}})]
-        (assertions
-          "mock remote is created"
-          (some? remote) => true))))
+    (let [remote (ctr/mock-remote
+                   {`fetch-item {`fetch-item {:item/id 9 :item/label "Mocked"}}
+                    :default    {}})
+          app    (ct/build-test-app {:root-class Root
+                                     :remotes    {:remote remote}})]
+      (comp/transact! app [(fetch-item {:item/id 9})])
+      (assertions
+        "returns the canned body for the mutation symbol, which merges into state"
+        (get-in (rapp/current-state app) [:item/id 9 :item/label]) => "Mocked")))
 
   (component "function-based responses"
     (behavior "matches by function"
@@ -912,15 +924,15 @@
           @matched => true))))
 
   (component "default-response option"
-    (behavior "uses default for unmatched requests"
-      (let [remote (ctr/mock-remote
-                     {}
-                     :default-response {:fallback true})
-            app    (ct/build-test-app {:root-class Root
-                                       :remotes    {:remote remote}})]
-        (assertions
-          "remote created with default"
-          (some? remote) => true))))
+    (let [remote (ctr/mock-remote
+                   {}
+                   :default-response {`fetch-item {:item/id 9 :item/label "Fallback"}})
+          app    (ct/build-test-app {:root-class Root
+                                     :remotes    {:remote remote}})]
+      (comp/transact! app [(fetch-item {:item/id 9})])
+      (assertions
+        "uses the default response for unmatched requests, which merges into state"
+        (get-in (rapp/current-state app) [:item/id 9 :item/label]) => "Fallback")))
 
   (component "on-unmatched option"
     (behavior "calls function for unmatched requests"
@@ -1021,7 +1033,7 @@
 ;; Tests: delayed-remote
 ;; =============================================================================
 
-(specification "delayed-remote" :focus
+(specification "delayed-remote"
   (behavior "allows external control of delivery"
     (let [ran?          (volatile! false)
           app-send-node {::txn/result-handler (fn [v] (vreset! ran? true))}
@@ -1079,17 +1091,14 @@
           @received-uri => "/custom/api"))))
 
   (component "error handling"
-    (behavior "handles non-200 status"
-      (let [ring-handler (fn [_] {:status 500 :body "Server error"})
-            remote       (ctr/ring-remote ring-handler)
-            app          (ct/build-test-app {:root-class Root
-                                             :remotes    {:remote remote}})]
-        ;; Should not throw, error is handled
-        ;; Use set-complete which has (remote [_] true)
-        (comp/transact! app [(set-complete {:item/id 1 :item/complete? true})])
-        (assertions
-          "transaction completed (error handled)"
-          true => true)))))
+    (let [ring-handler (fn [_] {:status 500 :body "Server error"})
+          remote       (ctr/ring-remote ring-handler)
+          app          (ct/build-test-app {:root-class Root
+                                           :remotes    {:remote remote}})]
+      (comp/transact! app [(record-remote-outcome {})])
+      (assertions
+        "runs the mutation's error path with the non-200 status code"
+        (:remote/outcome (rapp/current-state app)) => [:error 500]))))
 
 ;; =============================================================================
 ;; Tests: fulcro-ring-remote
@@ -1369,6 +1378,80 @@
           "both timers fired"
           @result => [:first :nested]))))
 
+  (component "a single advance across several fire times"
+    (timers/with-mock-timers
+      (let [fired (atom [])]
+        (sched/defer #(swap! fired conj [3 (timers/mock-time)]) 300)
+        (sched/defer #(swap! fired conj [1 (timers/mock-time)]) 100)
+        (sched/defer #(swap! fired conj [2 (timers/mock-time)]) 200)
+        (sched/defer #(swap! fired conj [:tie (timers/mock-time)]) 100)
+        (assertions
+          "returns the target time"
+          (timers/advance-time! 350) => 350
+          "fires timers in fire-at order (ties in scheduling order), each seeing its own fire time as the clock"
+          @fired => [[1 100] [:tie 100] [2 200] [3 300]]
+          "leaves the clock at the target time"
+          (timers/mock-time) => 350))))
+
+  (component "a callback that schedules a timer due inside the advance window"
+    (timers/with-mock-timers
+      (let [fired (atom [])]
+        (sched/defer (fn []
+                       (swap! fired conj [:outer (timers/mock-time)])
+                       (sched/defer #(swap! fired conj [:inner (timers/mock-time)]) 50))
+          100)
+        (assertions
+          "returns the target time"
+          (timers/advance-time! 200) => 200
+          "fires the nested timer in the same advance, at its own fire time (outer fire time + delay)"
+          @fired => [[:outer 100] [:inner 150]]
+          "leaves nothing pending"
+          (timers/pending-timer-count) => 0))))
+
+  (component "a self-rescheduling (repeating) timer"
+    (timers/with-mock-timers
+      (let [ticks (atom [])]
+        (letfn [(tick []
+                  (swap! ticks conj (timers/mock-time))
+                  (sched/defer tick 100))]
+          (sched/defer tick 100))
+        (timers/advance-time! 350)
+        (assertions
+          "fires once per period inside the window"
+          @ticks => [100 200 300]
+          "leaves the next repetition pending at the following period"
+          (timers/next-timer-at) => 400))))
+
+  (component "a timer cancelled by an earlier callback in the same advance"
+    (timers/with-mock-timers
+      (let [fired    (atom [])
+            cancel-b (atom nil)]
+        (sched/defer (fn []
+                       (swap! fired conj :a)
+                       (@cancel-b))
+          100)
+        (reset! cancel-b (sched/defer #(swap! fired conj :b) 200))
+        (sched/defer #(swap! fired conj :c) 300)
+        (timers/advance-time! 400)
+        (assertions
+          "runs only the timers that are still scheduled when their turn comes"
+          @fired => [:a :c]))))
+
+  (component "clear-timers! called from a callback in the same advance"
+    (timers/with-mock-timers
+      (let [fired (atom [])]
+        (sched/defer (fn []
+                       (swap! fired conj :a)
+                       (timers/clear-timers!))
+          100)
+        (sched/defer #(swap! fired conj :b) 200)
+        (timers/advance-time! 400)
+        (assertions
+          "stops the remaining timers from firing"
+          @fired => [:a]
+          "leaves nothing pending"
+          (timers/pending-timer-count) => 0))))
+
   (behavior "throws outside mock context"
     (assertions
       "throws IllegalStateException"
@@ -1399,6 +1482,19 @@
         (assertions
           "second timer also fired"
           @fired => [100 200]))))
+
+  (component "setting time past a timer whose callback schedules another due timer"
+    (timers/with-mock-timers
+      (let [fired (atom [])]
+        (sched/defer (fn []
+                       (swap! fired conj [:outer (timers/mock-time)])
+                       (sched/defer #(swap! fired conj [:inner (timers/mock-time)]) 50))
+          100)
+        (assertions
+          "returns the target time"
+          (timers/set-time! 200) => 200
+          "fires both, each at its own fire time"
+          @fired => [[:outer 100] [:inner 150]]))))
 
   (behavior "throws outside mock context"
     (assertions
@@ -1441,6 +1537,21 @@
         (assertions
           "fired in scheduled order"
           @order => [1 2 3]))))
+
+  (component "a timer cancelled by an earlier callback"
+    (timers/with-mock-timers
+      (let [fired    (atom [])
+            cancel-b (atom nil)]
+        (sched/defer (fn []
+                       (swap! fired conj :a)
+                       (@cancel-b))
+          100)
+        (reset! cancel-b (sched/defer #(swap! fired conj :b) 200))
+        (assertions
+          "counts only the timers that actually fired"
+          (timers/fire-all-timers!) => 1
+          "skips the cancelled timer"
+          @fired => [:a]))))
 
   (behavior "throws outside mock context"
     (assertions
@@ -1566,8 +1677,8 @@
    :initial-state {:actor/id :param/id :actor/value 0}})
 
 (uism/defstatemachine test-state-machine
-  {::uism/actor-names #{:actor}
-   ::uism/aliases     {:value [:actor :actor/value]}
+  {::uism/actor-names                                                               #{:actor}
+   ::uism/aliases                                                                   {:value [:actor :actor/value]}
    ::uism/states
    {:initial {::uism/handler (fn [env]
                                (-> env
@@ -1649,7 +1760,7 @@
 ;; =============================================================================
 
 (uism/defstatemachine timeout-machine
-  {::uism/actor-names #{:actor}
+  {::uism/actor-names                                                            #{:actor}
    ::uism/states
    {:initial   {::uism/handler (fn [env]
                                  (-> env
@@ -2792,3 +2903,240 @@
         "network events cleared"
         (ct/captured-network-events app) => []))))
 
+;; =============================================================================
+;; UI interaction and inspection API
+;; =============================================================================
+
+(defsc ApiRoot [this {:ui/keys [clicks text checked? blurs hovers nickname]}]
+  {:query         [:ui/clicks :ui/text :ui/checked? :ui/blurs :ui/hovers :ui/nickname]
+   :initial-state {:ui/clicks 0 :ui/text "" :ui/checked? false :ui/blurs 0 :ui/hovers 0 :ui/nickname ""}}
+  (let [put! (fn [k v] (comp/transact! this [(set-value {:path [k] :value v})]))]
+    (dom/div {:id "api-root"}
+      (dom/button {:id "api-click" :className "btn primary" :onClick #(put! :ui/clicks (inc clicks))} "Click")
+      (dom/span {:id "api-clicks"} (str clicks))
+      (dom/input {:id       "api-text" :type "text" :value text
+                  :onChange (fn [e] (put! :ui/text (-> e :target :value)))
+                  :onBlur   (fn [_] (put! :ui/blurs (inc blurs)))})
+      (dom/span {:id "api-blurs"} (str blurs))
+      (dom/input {:id       "api-check" :type "checkbox" :checked checked?
+                  :onChange (fn [e] (put! :ui/checked? (-> e :target :checked)))})
+      (dom/div {:id "api-hover" :onMouseEnter (fn [_] (put! :ui/hovers (inc hovers)))} (str hovers))
+      (dom/div {:className "field"}
+        (dom/label {} "Nickname")
+        (dom/input {:id "api-nickname" :value nickname :onChange (fn [e] (put! :ui/nickname (-> e :target :value)))}))
+      (dom/p {:id "api-gone" :style {:display "none"}} "gone")
+      (dom/p {:id "api-invisible" :style {:visibility "hidden"}} "invisible")
+      (dom/button {:id "api-disabled" :disabled true} "Disabled")
+      (dom/ul {:id "api-list"}
+        (dom/li {:className "row"} "one")
+        (dom/li {:className "row"} "two")))))
+
+(specification "UI interaction helpers"
+  (let [app (ct/build-test-app {:root-class ApiRoot})]
+    (ct/click! app "api-click")
+    (ct/type-into! app "api-text" "hello")
+    (ct/change! app "api-check" {:target {:checked true}})
+    (ct/blur! app "api-text")
+    (ct/invoke-handler! app "api-hover" :onMouseEnter {})
+    (ct/invoke-labeled-handler! app "Nickname" :onChange {:target {:value "nick"}})
+    (assertions
+      "click! runs the element's onClick"
+      (ct/text-of app "api-clicks") => "1"
+      "type-into! runs onChange with the typed value"
+      (ct/input-value app "api-text") => "hello"
+      "change! runs onChange with the given event"
+      (ct/checked? app "api-check") => true
+      "blur! runs onBlur"
+      (ct/text-of app "api-blurs") => "1"
+      "invoke-handler! runs the named handler"
+      (ct/text-of app "api-hover") => "1"
+      "invoke-labeled-handler! runs the handler of the input labelled by the pattern"
+      (ct/input-value app "api-nickname") => "nick"))
+  (let [app    (ct/build-test-app {:root-class ApiRoot})
+        frames (count (ct/render-history app))]
+    (assertions
+      "the interaction helpers return nil and do nothing when the id is missing"
+      [(ct/click! app "missing") (ct/type-into! app "missing" "x") (ct/change! app "missing" {})
+       (ct/blur! app "missing") (ct/invoke-handler! app "missing" :onClick {})] => [nil nil nil nil nil]
+      (count (ct/render-history app)) => frames)))
+
+(specification "UI inspection helpers"
+  (let [app (ct/build-test-app {:root-class ApiRoot})]
+    (ct/click! app "api-click")
+    (assertions
+      "element finds an element by id"
+      (hic/element-tag (ct/element app "api-click")) => :button
+      "element is nil for a missing id"
+      (ct/element app "missing") => nil
+      "elements-by-class finds every element with the class"
+      (mapv hic/element-text (ct/elements-by-class app "row")) => ["one" "two"]
+      "elements-by-tag finds every element with the tag"
+      (count (ct/elements-by-tag app :li)) => 2
+      "text-of reads the most recent frame"
+      (ct/text-of app "api-clicks") => "1"
+      "text-of reads an older frame when given a frame index"
+      (ct/text-of app "api-clicks" 1) => "0"
+      "attr-of reads an attribute"
+      (ct/attr-of app "api-check" :type) => "checkbox"
+      "classes-of returns the classes as a set"
+      (ct/classes-of app "api-click") => #{"btn" "primary"}
+      "exists? tells whether the id is rendered"
+      [(ct/exists? app "api-click") (ct/exists? app "missing")] => [true false]
+      "has-class? checks one class"
+      [(ct/has-class? app "api-click" "primary") (ct/has-class? app "api-click" "secondary")] => [true false]
+      "visible? is true for a rendered element without hiding inline style"
+      (ct/visible? app "api-click") => true
+      "visible? is false for display none and visibility hidden"
+      [(ct/visible? app "api-gone") (ct/visible? app "api-invisible")] => [false false]
+      "visible? is falsey for a missing element"
+      (boolean (ct/visible? app "missing")) => false
+      "input-value reads an input's value"
+      (ct/input-value app "api-text") => ""
+      "checked? reads the checked state"
+      (ct/checked? app "api-check") => false
+      "disabled? reads the disabled state"
+      [(ct/disabled? app "api-disabled") (ct/disabled? app "api-click")] => [true false]
+      "count-elements counts the elements that match the predicate"
+      (ct/count-elements app #(= :li (hic/element-tag %))) => 2)))
+
+;; =============================================================================
+;; pending-sends
+;; =============================================================================
+
+(specification "pending-sends"
+  (let [held (atom [])
+        app  (ct/build-test-app {:root-class SimpleRenderingRoot
+                                 :remotes    {:remote {:transmit! (fn [_ send-node] (swap! held conj send-node))}}})]
+    (assertions
+      "is empty when nothing waits for the remote"
+      (count (ct/pending-sends app :remote)) => 0)
+    (comp/transact! app [(remote-only-mutation {:x 1})])
+    (assertions
+      "holds the sends the remote has not answered yet"
+      (count (ct/pending-sends app :remote)) => 1
+      "holds the mutation that was sent"
+      (-> (ct/pending-sends app :remote) first :com.fulcrologic.fulcro.algorithms.tx-processing/ast :children first :key)
+      => `remote-only-mutation)))
+
+;; =============================================================================
+;; Isolated component rendering
+;; =============================================================================
+
+(def widget-log (atom []))
+
+(defsc HookedWidget [_ {:widget/keys [label]}]
+  {:query [:widget/label]}
+  (let [[n set-n!] (hooks/use-state 0)]
+    (hooks/use-effect
+      (fn []
+        (swap! widget-log conj :mounted)
+        (fn [] (swap! widget-log conj :cleaned-up)))
+      [])
+    (dom/div {:id "widget"}
+      (dom/span {:id "widget-label"} label)
+      (dom/span {:id "widget-n"} (str n))
+      (dom/button {:id "widget-inc" :onClick #(set-n! inc)} "+"))))
+
+(def ui-hooked-widget (comp/factory HookedWidget))
+
+(specification "render-component and render-component-hiccup"
+  (reset! widget-log [])
+  (let [ctx    (hooks/make-rendering-context)
+        first  (ct/render-component ctx (ui-hooked-widget {:widget/label "A"}))
+        hiccup (ct/render-component-hiccup ctx (ui-hooked-widget {:widget/label "B"}))]
+    (hic/click! (hic/find-by-id hiccup "widget-inc"))
+    (let [after (ct/render-component-hiccup ctx (ui-hooked-widget {:widget/label "B"}))]
+      (assertions
+        "render-component returns the dom-server Element tree"
+        (dom/element? first) => true
+        "render-component-hiccup returns hiccup rendered with the given props"
+        (hic/text-of hiccup "widget-label") => "B"
+        "hook state persists in the context between renders"
+        (hic/text-of after "widget-n") => "1"
+        "effects run once, after the first render"
+        @widget-log => [:mounted]))))
+
+(specification "mount-component"
+  (reset! widget-log [])
+  (let [ctx     (hooks/make-rendering-context)
+        mounted (ct/mount-component ctx ui-hooked-widget {:widget/label "A"})]
+    (assertions
+      "current-hiccup holds the initial render"
+      (hic/text-of (ct/current-hiccup mounted) "widget-n") => "0")
+    (hic/click! (hic/find-by-id (ct/current-hiccup mounted) "widget-inc"))
+    (assertions
+      "re-renders when hook state changes"
+      (hic/text-of (ct/current-hiccup mounted) "widget-n") => "1")
+    (ct/update-props! mounted #(assoc % :widget/label "B"))
+    (assertions
+      "update-props! re-renders with props derived from the current ones"
+      (hic/text-of (ct/current-hiccup mounted) "widget-label") => "B")
+    (ct/set-props! mounted {:widget/label "C"})
+    (assertions
+      "set-props! re-renders with the new props, keeping hook state"
+      (hic/text-of (ct/current-hiccup mounted) "widget-label") => "C"
+      (hic/text-of (ct/current-hiccup mounted) "widget-n") => "1")
+    (ct/unmount-component! mounted)
+    (assertions
+      "unmount-component! runs the effect cleanups"
+      @widget-log => [:mounted :cleaned-up]
+      "unmount-component! clears the hiccup and the hook state"
+      (ct/current-hiccup mounted) => nil
+      (hooks/get-context-hook-registry ctx) => {})))
+
+;; =============================================================================
+;; hiccup-for with hooks
+;; =============================================================================
+
+(defsc HookedRoot [_ _]
+  {:query         []
+   :initial-state {}}
+  (dom/div {:id "hooked-root"}
+    (ui-hooked-widget {:widget/label "live"})))
+
+(specification "hiccup-for a component that uses effects"
+  (reset! widget-log [])
+  (let [app          (ct/build-test-app {:root-class HookedRoot})
+        _            (ct/click! app "widget-inc")
+        registry     (fn [] (-> app ::app/runtime-atom deref ::hooks/hook-registry))
+        before       (registry)
+        log-before   @widget-log
+        result       (try (ct/hiccup-for app HookedWidget nil) (catch Throwable t t))]
+    (assertions
+      "renders without throwing"
+      (instance? Throwable result) => false
+      "returns the component's hiccup"
+      (when (vector? result) (hic/text-of result "widget-n")) => "0"
+      "does not run the component's effects"
+      @widget-log => log-before
+      "leaves the live app's hook registry untouched"
+      (= before (registry)) => true
+      "leaves the live app's hook state as it was"
+      (ct/text-of app "widget-n") => "1")))
+
+;; =============================================================================
+;; Render failures are logged
+;; =============================================================================
+
+(defsc ExplodingRoot [_ {:ui/keys [explode?]}]
+  {:query         [:ui/explode?]
+   :initial-state {:ui/explode? false}}
+  (if explode?
+    (throw (ex-info "kaboom" {}))
+    (dom/div {:id "fine"} "fine")))
+
+(specification "A render that throws"
+  (let [app    (ct/build-test-app {:root-class ExplodingRoot})
+        logged (atom [])]
+    (log/with-merged-config {:min-level :info
+                             :appenders {:capture {:enabled? true
+                                                   :fn       (fn [data] (swap! logged conj data))}}}
+      (comp/transact! app [(set-value {:path [:ui/explode?] :value true})]))
+    (let [entry (first (filter #(= :error (:level %)) @logged))]
+      (assertions
+        "is logged at error level"
+        (some? entry) => true
+        "is logged with the exception"
+        (some-> entry :?err ex-message) => "kaboom"
+        "still records a frame whose :rendered is nil"
+        (:rendered (ct/last-frame app)) => nil))))

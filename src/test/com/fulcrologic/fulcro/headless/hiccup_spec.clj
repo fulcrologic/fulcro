@@ -441,6 +441,21 @@
       "Returns nil when label not found"
       (hic/find-input-for-label tree "Nonexistent") => nil)))
 
+(specification "find-input-for-label with several matching fields after other inputs"
+  (let [tree [:div {}
+              [:input {:id "search"}]
+              [:div {:className "field"}
+               [:label {} "Amount"]
+               [:input {:id "amount-1"}]]
+              [:div {:className "field"}
+               [:label {} "Amount"]
+               [:input {:id "amount-2"}]]]]
+    (assertions
+      "returns the input of the first matching field"
+      (hic/element-attr (hic/find-input-for-label tree "Amount") :id) => "amount-1"
+      "agrees with find-nth-input-for-label at index 0"
+      (hic/find-input-for-label tree "Amount") => (hic/find-nth-input-for-label tree "Amount" 0))))
+
 (specification "find-input-for-label with :label attribute"
   (let [tree [:div {}
               [:CustomField {:label "Email Address"}
@@ -477,6 +492,27 @@
 
       "Returns nil for out of bounds"
       (hic/find-nth-input-for-label tree "Amount" 10) => nil)))
+
+(specification "find-nth-input-for-label with other inputs before the fields"
+  (let [tree [:div {}
+              [:input {:id "search"}]
+              [:div {:className "field"}
+               [:label {} "Amount"]
+               [:input {:id "amount-1"}]]
+              [:div {:className "field"}
+               [:label {} "Amount"]
+               [:input {:id "amount-2"}]]]]
+    (assertions
+      "resolves each matching label to the input of its own field"
+      (hic/element-attr (hic/find-nth-input-for-label tree "Amount" 0) :id) => "amount-1"
+      (hic/element-attr (hic/find-nth-input-for-label tree "Amount" 1) :id) => "amount-2"
+      "counts only the fields, not the containers that enclose them"
+      (hic/find-nth-input-for-label tree "Amount" 2) => nil
+      "is what type-text-into-labeled! types into"
+      (let [typed (atom nil)
+            tree  (assoc-in tree [4 3 1 :onChange] (fn [e] (reset! typed (-> e :target :value))))]
+        (hic/type-text-into-labeled! tree "Amount" "42" 1)
+        @typed) => "42")))
 
 ;; =============================================================================
 ;; Bubbling Click Tests

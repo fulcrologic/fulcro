@@ -265,12 +265,41 @@
         (mapv render-component output)
         (recur output)))))
 
+(defn ^:no-doc react-key-of
+  "The React key of the child `x`: a component instance's (kept in props by `comp/factory`), an
+   Element's, or a keyed `comp/fragment`'s (kept as metadata on its vector). nil when unkeyed."
+  [x]
+  (cond
+    (component-instance? x) (some-> x :props :fulcro$reactKey)
+    (instance? Element x) (:react-key x)
+    (vector? x) (:fulcro$reactKey (clojure.core/meta x))))
+
+(defn ^:no-doc with-slots
+  "Headless hooks support. Returns `children` (a possibly nested sequence) as nested vectors in which every
+   component instance and Element carries its React slot under `prefix` as `::slot` metadata. A slot is a
+   vector with one step per array scope: the child's key as `[:key k]`, else its index in the source list.
+   A nil child still holds its index, and a nested sequence is one slot with its own scope inside."
+  [children prefix]
+  (into []
+    (map-indexed
+      (fn [i c]
+        (let [k    (react-key-of c)
+              slot (conj prefix (if (some? k) [:key k] i))]
+          (cond
+            (sequential? c) (with-slots c slot)
+            (or (component-instance? c) (instance? Element c)) (vary-meta c assoc ::slot slot)
+            :else c))))
+    children))
+
 (defn element
   "Creates a dom node."
   [{:keys [tag attrs react-key children] :as elem}]
   (assert (name tag))
   (assert (or (nil? attrs) (map? attrs)) (format "elem %s attrs invalid" elem))
-  (let [children         (flatten children)
+  (let [children         (flatten (if hooks-ctx/*current-path*
+                                    ;; headless hooks: record each child's React slot before flattening loses it
+                                    (with-slots children [])
+                                    children))
         child-node-count (count children)
         reduce-fn        (if (> child-node-count 1)
                            r/reduce

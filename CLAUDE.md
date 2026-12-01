@@ -70,6 +70,6 @@ Main namespaces:
 
 ## Commit Messages
 
-- Format: a single-sentence summary line, a blank line, then a concise bullet list of what was done.
-- No AI attribution: no `Co-Authored-By: Claude ...` trailer, no "with Claude" / "Generated with Claude Code".
+- Format: one short summary sentence, a blank line, then a bullet list of specific, high-level (changelog-like) items.
+- No AI attribution of any kind: no `Co-Authored-By: Claude ...` trailer, no "with Claude" / "Generated with Claude Code".
 - Squash work-in-progress commits so each unit of work lands as one commit.

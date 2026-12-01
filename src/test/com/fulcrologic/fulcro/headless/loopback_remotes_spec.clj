@@ -11,12 +11,18 @@
    - Subsequent requests see the logged-in user
    - Logout clears the session"
   (:require
+    [clojure.core.async :as async]
     [com.fulcrologic.fulcro.algorithms.transit :as transit]
+    [com.fulcrologic.fulcro.algorithms.tx-processing :as txn]
     [com.fulcrologic.fulcro.components :as comp :refer [defsc]]
+    [com.fulcrologic.fulcro.data-fetch :as df]
     [com.fulcrologic.fulcro.headless :as ct]
     [com.fulcrologic.fulcro.headless.loopback-remotes :as ctr]
-    [com.fulcrologic.fulcro.mutations :refer [defmutation]]
+    [com.fulcrologic.fulcro.mutations :as m :refer [defmutation]]
     [com.fulcrologic.fulcro.raw.application :as rapp]
+    [com.wsscode.pathom.connect :as pc]
+    [com.wsscode.pathom.core :as p]
+    [edn-query-language.core :as eql]
     [fulcro-spec.core :refer [assertions behavior component specification]]
     [ring.middleware.session :refer [wrap-session]]
     [ring.middleware.session.memory :refer [memory-store]]))
@@ -391,3 +397,242 @@
           (get-in (rapp/current-state app) [:session/current-user :user/name]) => "Pre-Authed User"
           "is logged in"
           (:session/logged-in? (rapp/current-state app)) => true)))))
+
+;; =============================================================================
+;; End-to-end remote behavior (response data reaching client state)
+;; =============================================================================
+
+(defsc RemoteRoot [_ _]
+  {:query         [{:current-user (comp/get-query User)}]
+   :initial-state {}}
+  nil)
+
+(defmutation rename-user [_]
+  (remote [env] (m/returning env User)))
+
+(defmutation record-outcome [_]
+  (remote [_] true)
+  (ok-action [{:keys [state result]}]
+    (swap! state update :outcomes (fnil conj []) [:ok (:status-code result)]))
+  (error-action [{:keys [state result]}]
+    (swap! state update :outcomes (fnil conj []) [:error (:status-code result)])))
+
+(defmutation load-user-on-ok [_]
+  (remote [_] true)
+  (ok-action [{:keys [app]}]
+    (df/load! app :current-user User)))
+
+(def user-query [{:current-user [:user/id :user/name :user/role]}])
+
+(defmutation throwing-ok [_]
+  (remote [_] true)
+  (ok-action [_] (throw (ex-info "bug in application ok-action" {}))))
+
+(defn- test-app [remote]
+  (ct/build-test-app {:root-class RemoteRoot :remotes {:remote remote}}))
+
+(defn- current-user-name [app]
+  (let [state (rapp/current-state app)]
+    (get-in state (conj (:current-user state) :user/name))))
+
+(defn- outcomes [app] (:outcomes (rapp/current-state app)))
+
+(specification "mock-remote (end to end)"
+  (component "matching by mutation symbol"
+    (let [app (test-app (ctr/mock-remote {`rename-user {`rename-user {:user/id 5 :user/name "Mocked"}}}))]
+      (comp/transact! app [(rename-user {:user/id 5})])
+      (assertions
+        "merges the canned body of a mutation that has a returning join"
+        (get-in (rapp/current-state app) [:user/id 5 :user/name]) => "Mocked")))
+
+  (component "matching by exact EQL"
+    (let [app (test-app (ctr/mock-remote {user-query {:current-user {:user/id 1 :user/name "Exact"}}}))]
+      (df/load! app :current-user User)
+      (assertions
+        "merges the canned body for the exact query into state"
+        (current-user-name app) => "Exact")))
+
+  (component "the :default key"
+    (let [app (test-app (ctr/mock-remote {:default {:current-user {:user/id 2 :user/name "Default key"}}}))]
+      (df/load! app :current-user User)
+      (assertions
+        "merges the :default body for an unmatched request"
+        (current-user-name app) => "Default key")))
+
+  (component ":default-response option"
+    (let [app (test-app (ctr/mock-remote {} :default-response {:current-user {:user/id 3 :user/name "Fallback"}}))]
+      (df/load! app :current-user User)
+      (assertions
+        "merges the default response for an unmatched request"
+        (current-user-name app) => "Fallback"))))
+
+(specification "failing-remote (end to end)"
+  (component "always failing"
+    (let [app (test-app (ctr/failing-remote :status-code 503 :error-message "down"))]
+      (comp/transact! app [(record-outcome {})])
+      (assertions
+        "runs the error path with the configured status code"
+        (outcomes app) => [[:error 503]])))
+
+  (component "fail-after"
+    (let [app (test-app (ctr/failing-remote
+                          :fail-after 2
+                          :delegate (ctr/sync-remote (constantly {}))))]
+      (dotimes [_ 3] (comp/transact! app [(record-outcome {})]))
+      (assertions
+        "succeeds for the first N requests and runs the error path for request N+1"
+        (outcomes app) => [[:ok 200] [:ok 200] [:error 500]]))))
+
+(specification "ring-remote (end to end)"
+  (component "200 response"
+    (let [app (test-app (ctr/ring-remote (fn [_] {:status 200
+                                                  :body   (pr-str {:current-user {:user/id 1 :user/name "Ring"}})})))]
+      (df/load! app :current-user User)
+      (assertions
+        "decodes the EDN body and merges it into state"
+        (current-user-name app) => "Ring")))
+
+  (component "non-200 response"
+    (let [app (test-app (ctr/ring-remote (fn [_] {:status 403 :body "Forbidden"})))]
+      (comp/transact! app [(record-outcome {})])
+      (assertions
+        "runs the error path with the handler's status code"
+        (outcomes app) => [[:error 403]]))))
+
+(specification "sync-remote (end to end)"
+  (component "transform-response"
+    (let [app (test-app (ctr/sync-remote
+                          (fn [_] {:current-user {:user/id 1 :user/name "raw"}})
+                          :transform-response #(assoc-in % [:current-user :user/name] "transformed")))]
+      (df/load! app :current-user User)
+      (assertions
+        "merges the transformed response into state"
+        (current-user-name app) => "transformed")))
+
+  (component "on-error"
+    (let [app (test-app (ctr/sync-remote
+                          (fn [_] (throw (ex-info "handler failed" {})))
+                          :on-error (fn [e _eql] {:status-code 503 :body {} :error (ex-message e)})))]
+      (comp/transact! app [(record-outcome {})])
+      (assertions
+        "delivers the on-error result, so the error path sees its status code"
+        (outcomes app) => [[:error 503]])))
+
+  (component "a result-handler that throws"
+    (let [calls  (atom [])
+          remote (ctr/sync-remote (constantly {:ok true}))]
+      (try
+        ((:transmit! remote) remote {::txn/ast            (eql/query->ast [:x])
+                                     ::txn/result-handler (fn [result]
+                                                            (swap! calls conj (:status-code result))
+                                                            (throw (ex-info "merge failed" {})))})
+        (catch Exception _ nil))
+      (assertions
+        "is called exactly once, with the real response (not a synthetic 500)"
+        @calls => [200])))
+
+  (component "an ok-action that throws"
+    (let [{:keys [remote recordings]} (ctr/recording-remote :delegate (ctr/sync-remote (constantly {})))
+          app (test-app remote)]
+      (comp/transact! app [(throwing-ok {})])
+      (assertions
+        "results in a single 200 response being delivered"
+        (mapv (comp :status-code :response) @recordings) => [200]))))
+
+(specification "fulcro-ring-remote (end to end)"
+  (let [received (atom nil)
+        handler  (fn [{:keys [body]}]
+                   (reset! received (transit/transit-str->clj (slurp body)))
+                   {:status 200
+                    :body   (transit/transit-clj->str {:current-user {:user/id 4 :user/name "Transit"}})})
+        app      (test-app (ctr/fulcro-ring-remote handler))]
+    (df/load! app :current-user User)
+    (assertions
+      "sends the EQL transit-encoded to the handler"
+      @received => user-query
+      "decodes the transit response and merges it into state"
+      (current-user-name app) => "Transit"))
+
+  (component "a result-handler that throws"
+    (let [calls  (atom [])
+          remote (ctr/fulcro-ring-remote (fn [_] {:status 200 :body (transit/transit-clj->str {})}))]
+      (try
+        ((:transmit! remote) remote {::txn/ast            (eql/query->ast [:x])
+                                     ::txn/result-handler (fn [result]
+                                                            (swap! calls conj (:status-code result))
+                                                            (throw (ex-info "merge failed" {})))})
+        (catch Exception _ nil))
+      (assertions
+        "is called exactly once, with the real response (not a synthetic 500)"
+        @calls => [200]))))
+
+(pc/defresolver current-user-resolver [env _]
+  {::pc/output [{:current-user [:user/id :user/name]}]}
+  {:current-user {:user/id 7 :user/name (:user-name env "Pathom")}})
+
+(def pathom-parser
+  (p/parser {::p/env     {::p/reader [p/map-reader pc/reader2 pc/open-ident-reader]}
+             ::p/mutate  pc/mutate
+             ::p/plugins [(pc/connect-plugin {::pc/register [current-user-resolver]})]}))
+
+(def async-pathom-parser
+  (p/async-parser {::p/env     {::p/reader [p/map-reader pc/async-reader2 pc/open-ident-reader]}
+                   ::p/mutate  pc/mutate-async
+                   ::p/plugins [(pc/connect-plugin {::pc/register [current-user-resolver]})]}))
+
+(specification "pathom-remote (end to end)"
+  (component "synchronous parser"
+    (let [app (test-app (ctr/pathom-remote pathom-parser :env-fn (fn [] {:user-name "From env"})))]
+      (df/load! app :current-user User)
+      (assertions
+        "resolves the query with the env-fn environment and merges the result into state"
+        (current-user-name app) => "From env")))
+
+  (component "an env-fn that returns nil"
+    (let [app (test-app (ctr/pathom-remote pathom-parser :env-fn (fn [] nil)))]
+      (df/load! app :current-user User)
+      (assertions
+        "still calls the parser with an env (nil) and the query, and merges the result into state"
+        (current-user-name app) => "Pathom")))
+
+  (component "async parser"
+    (let [app (test-app (ctr/pathom-remote async-pathom-parser :env-fn (fn [] {}) :async? true))]
+      (df/load! app :current-user User)
+      (assertions
+        "waits for the channel result and merges it into state"
+        (current-user-name app) => "Pathom"))))
+
+(specification "delayed-remote"
+  (component "a request queued while results are being delivered"
+    (let [remote (ctr/delayed-remote
+                   (ctr/sync-remote (fn [eql]
+                                      (if (= eql user-query)
+                                        {:current-user {:user/id 1 :user/name "Loaded later"}}
+                                        {}))))
+          app    (test-app remote)]
+      (comp/transact! app [(load-user-on-ok {})])
+      (ctr/deliver-results! remote)
+      (let [name-after-first (current-user-name app)]
+        (ctr/deliver-results! remote)
+        (assertions
+          "stays pending through the delivery that triggered it"
+          name-after-first => nil
+          "is delivered by the next deliver-results!"
+          (current-user-name app) => "Loaded later"))))
+
+  (component "abort!"
+    (let [remote (ctr/delayed-remote
+                   (ctr/sync-remote (fn [eql]
+                                      (let [k (first (keys (first eql)))]
+                                        {k {:user/id (if (= k :a-user) 1 2) :user/name (name k)}}))))
+          app    (test-app remote)]
+      (df/load! app :a-user User {:abort-id :a})
+      (df/load! app :b-user User {:abort-id :b})
+      (rapp/abort! app :a)
+      (ctr/deliver-results! remote)
+      (let [state (rapp/current-state app)]
+        (assertions
+          "cancels the request with the matching abort id"
+          (:a-user state) => nil
+          "still delivers requests with other abort ids"
+          (:b-user state) => [:user/id 2])))))

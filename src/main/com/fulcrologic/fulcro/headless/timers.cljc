@@ -61,70 +61,86 @@
   (count (pending-timers)))
 
 (defn- fire-timer!
-  "Fire a single timer entry, removing it from pending."
+  "Fire a single timer entry, removing it from pending. Skips (and returns false for) a timer that has been
+   cancelled; returns true when the callback ran."
   [{:keys [id callback active]}]
-  (when @active
-    (swap! *pending-timers* (fn [timers] (filterv #(not= id (:id %)) timers)))
-    (try
-      (callback)
-      (catch Exception e
-        (throw (ex-info "Timer callback threw exception"
-                 {:timer-id id}
-                 e))))))
+  (if @active
+    (do
+      (swap! *pending-timers* (fn [timers] (filterv #(not= id (:id %)) timers)))
+      (try
+        (callback)
+        (catch #?(:clj Exception :cljs :default) e
+          (throw (ex-info "Timer callback threw exception"
+                   {:timer-id id}
+                   e))))
+      true)
+    false))
 
-(defn- timers-ready-to-fire
-  "Get all timers that should fire at or before the current mock time."
-  []
-  (let [current @*mock-time*]
-    (filter #(<= (:fire-at %) current) @*pending-timers*)))
+(defn- next-due-timer
+  "Returns the pending timer with the earliest fire-at that is at or before `limit` (ties broken by
+   scheduling order), or nil if none is due."
+  [limit]
+  (reduce
+    (fn [best {:keys [fire-at id] :as timer}]
+      (if (and (<= fire-at limit)
+            (or (nil? best)
+              (< fire-at (:fire-at best))
+              (and (= fire-at (:fire-at best)) (< id (:id best)))))
+        timer
+        best))
+    nil
+    @*pending-timers*))
 
-(defn- fire-ready-timers!
-  "Fire all timers that are ready (fire-at <= current time)."
-  []
+(defn- run-clock-to!
+  "Moves the mock clock to `target`, firing every timer due at or before `target` one at a time in fire-at
+   order. The clock is set to each timer's fire-at while its callback runs (never moving backwards), so
+   timers scheduled by a callback are relative to that fire time and also fire if they fall inside the
+   window. Timers cancelled by an earlier callback do not fire. Leaves the clock at `target`."
+  [target]
+  (when (< target @*mock-time*)
+    (reset! *mock-time* target))
   (loop []
-    (when-let [ready (seq (timers-ready-to-fire))]
-      (doseq [timer ready]
-        (fire-timer! timer))
-      ;; Timers might schedule more timers, check again
-      (recur))))
+    (when-let [{:keys [fire-at] :as timer} (next-due-timer target)]
+      (swap! *mock-time* max fire-at)
+      (fire-timer! timer)
+      (recur)))
+  (reset! *mock-time* target))
 
 (defn advance-time!
   "Advance the mock time by the given number of milliseconds.
-   Fires any timers whose time has come.
+   Fires, in fire-at order, every timer whose time comes within the window, including timers scheduled
+   by callbacks during the advance. Each callback sees the clock at its own fire time.
 
    Returns the new mock time."
   [ms]
   (when-not *mock-time*
-    (throw (IllegalStateException. "advance-time! called outside of with-mock-timers")))
-  (swap! *mock-time* + ms)
-  (fire-ready-timers!)
+    (throw (#?(:clj IllegalStateException. :cljs js/Error.) "advance-time! called outside of with-mock-timers")))
+  (run-clock-to! (+ @*mock-time* ms))
   @*mock-time*)
 
 (defn set-time!
   "Set the mock time to an absolute value.
-   Fires any timers whose time has come.
+   Fires timers whose time has come exactly as `advance-time!` does.
 
    Returns the new mock time."
   [ms]
   (when-not *mock-time*
-    (throw (IllegalStateException. "set-time! called outside of with-mock-timers")))
-  (reset! *mock-time* ms)
-  (fire-ready-timers!)
+    (throw (#?(:clj IllegalStateException. :cljs js/Error.) "set-time! called outside of with-mock-timers")))
+  (run-clock-to! ms)
   @*mock-time*)
 
 (defn fire-all-timers!
   "Fire all pending timers immediately, regardless of their scheduled time.
    Timers are fired in order of their scheduled time.
 
+   Timers cancelled by an earlier callback are skipped, and timers scheduled by callbacks remain pending.
+
    Returns the number of timers fired."
   []
   (when-not *pending-timers*
-    (throw (IllegalStateException. "fire-all-timers! called outside of with-mock-timers")))
-  (let [timers (sort-by :fire-at @*pending-timers*)
-        count  (count timers)]
-    (doseq [timer timers]
-      (fire-timer! timer))
-    count))
+    (throw (#?(:clj IllegalStateException. :cljs js/Error.) "fire-all-timers! called outside of with-mock-timers")))
+  (let [timers (sort-by (juxt :fire-at :id) @*pending-timers*)]
+    (reduce (fn [fired timer] (if (fire-timer! timer) (inc fired) fired)) 0 timers)))
 
 (defn clear-timers!
   "Cancel and remove all pending timers without firing them.
@@ -132,7 +148,7 @@
    Returns the number of timers cleared."
   []
   (when-not *pending-timers*
-    (throw (IllegalStateException. "clear-timers! called outside of with-mock-timers")))
+    (throw (#?(:clj IllegalStateException. :cljs js/Error.) "clear-timers! called outside of with-mock-timers")))
   (let [timers @*pending-timers*
         count  (count timers)]
     (doseq [{:keys [active]} timers]
