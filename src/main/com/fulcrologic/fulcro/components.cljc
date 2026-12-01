@@ -769,7 +769,9 @@
                         (log/error "Props passed to" (component-name class) "are of the type"
                           (type->str (type (gobj/get props "fulcro$value")))
                           "instead of a map. Perhaps you meant to `map` the component over the props? See https://book.fulcrologic.com/#err-comp-props-not-a-map")))))
-               (create-element class props children))
+               ;; CLJ has no React to hand the key to: keep it in props, where headless rendering
+               ;; reads it (`:fulcro$reactKey`) to give keyed siblings their own hook state.
+               (create-element class #?(:clj (assoc props :fulcro$reactKey key) :cljs props) children))
              (do
                (log/error
                  "A Fulcro component was rendered outside of a parent context. This probably means you are using a library that has you pass rendering code to it as a lambda. Use `with-parent-context` to fix this. See https://book.fulcrologic.com/#err-comp-rendered-outside-parent-ctx")
@@ -999,10 +1001,12 @@
   #?(:clj
      (let [optional-props (first args)
            props?         (and (instance? APersistentMap optional-props) (not (component-instance? optional-props)))
-           [_ children] (if props?
-                          [(first args) (rest args)]
-                          [{} args])]
-       (vec children))
+           [props children] (if props?
+                              [(first args) (rest args)]
+                              [{} args])]
+       ;; The key rides along as metadata (invisible to SSR) so headless hooks can give keyed fragments identity.
+       (cond-> (vec children)
+         (contains? props :key) (with-meta {:fulcro$reactKey (:key props)})))
      :cljs
      (let [[props children] (if (map? (first args))
                               [(first args) (rest args)]

@@ -51,26 +51,29 @@
                                 :com.fulcrologic.fulcro.algorithms.tx-processing/result-handler
                                 :com.fulcrologic.fulcro.algorithms.tx-processing/update-handler]
                          :as   send-node}]
-     (try
-       (let [eql        (extract-eql ast)
-             eql        (if transform-request (transform-request eql) eql)
-             _          (when simulate-latency-ms
-                          (Thread/sleep (long simulate-latency-ms)))
-             raw-result (handler-fn eql)
-             ;; Handle async channel results - ReadPort is the protocol that channels implement
-             result     (if (instance? ReadPort raw-result)
-                          (async/<!! raw-result)
-                          raw-result)
-             result     (if transform-response (transform-response result) result)]
-         (result-handler {:status-code 200
-                          :body        result}))
-       (catch Exception e
-         (log/error e "Remote handler threw exception for" (extract-eql ast))
-         (if on-error
-           (result-handler (on-error e (extract-eql ast)))
-           (result-handler {:status-code 500
-                            :body        {}
-                            :error       (.getMessage e)})))))
+     ;; Only the handler is guarded: an exception thrown by the app's own result processing must not be
+     ;; turned into a second, synthetic network error.
+     (let [eql      (extract-eql ast)
+           response (try
+                      (let [eql        (if transform-request (transform-request eql) eql)
+                            _          (when simulate-latency-ms
+                                         (Thread/sleep (long simulate-latency-ms)))
+                            raw-result (handler-fn eql)
+                            ;; Handle async channel results - ReadPort is the protocol that channels implement
+                            result     (if (instance? ReadPort raw-result)
+                                         (async/<!! raw-result)
+                                         raw-result)
+                            result     (if transform-response (transform-response result) result)]
+                        {:status-code 200
+                         :body        result})
+                      (catch Exception e
+                        (log/error e "Remote handler threw exception for" eql)
+                        (if on-error
+                          (on-error e eql)
+                          {:status-code 500
+                           :body        {}
+                           :error       (.getMessage e)})))]
+       (result-handler response)))
 
    :abort!
    (fn abort! [_this _abort-id]
@@ -105,9 +108,8 @@
   [parser & {:keys [env-fn async?]}]
   (sync-remote
     (fn [eql]
-      (let [env    (when env-fn (env-fn))
-            result (if env
-                     (parser env eql)
+      (let [result (if env-fn
+                     (parser (env-fn) eql)
                      (parser eql))]
         (if async?
           (async/<!! result)
@@ -368,42 +370,54 @@
     {:transmit!
      (fn transmit! [_this {:com.fulcrologic.fulcro.algorithms.tx-processing/keys [ast result-handler]
                            :as                                                   send-node}]
-       (try
-         (let [eql                (extract-eql ast)
-               ;; Build the request through middleware
-               base-request       {:body    eql
-                                   :headers {}
-                                   :url     uri
-                                   :method  :post}
-               processed-request  (req-middleware base-request)
-               ;; Execute through Ring
-               {:keys [cookies session] :as current-state} @state-atom
-               raw-response       (simulate-ring-request
-                                    {:ring-handler ring-handler
-                                     :uri          (or (:url processed-request) uri)
-                                     :method       (or (:method processed-request) :post)
-                                     :headers      (:headers processed-request)
-                                     :body         (:body processed-request)
-                                     :cookies      cookies
-                                     :session      session})
-               ;; Update stateful data from response
-               _                  (swap! state-atom merge
-                                    (when (:cookies raw-response) {:cookies (merge cookies (:cookies raw-response))})
-                                    (when (:session raw-response) {:session (:session raw-response)}))
-               ;; Process response through middleware
-               processed-response (resp-middleware raw-response)]
-           (result-handler processed-response))
-         (catch Exception e
-           (log/error e "fulcro-ring-remote error for" (extract-eql ast))
-           (result-handler {:status-code 500
-                            :body        {}
-                            :error       (.getMessage e)}))))
+       (let [eql      (extract-eql ast)
+             response
+             (try
+               (let [;; Build the request through middleware
+                     base-request      {:body    eql
+                                        :headers {}
+                                        :url     uri
+                                        :method  :post}
+                     processed-request (req-middleware base-request)
+                     ;; Execute through Ring
+                     {:keys [cookies session]} @state-atom
+                     raw-response      (simulate-ring-request
+                                         {:ring-handler ring-handler
+                                          :uri          (or (:url processed-request) uri)
+                                          :method       (or (:method processed-request) :post)
+                                          :headers      (:headers processed-request)
+                                          :body         (:body processed-request)
+                                          :cookies      cookies
+                                          :session      session})]
+                 ;; Update stateful data from response
+                 (swap! state-atom merge
+                   (when (:cookies raw-response) {:cookies (merge cookies (:cookies raw-response))})
+                   (when (:session raw-response) {:session (:session raw-response)}))
+                 ;; Process response through middleware
+                 (resp-middleware raw-response))
+               (catch Exception e
+                 (log/error e "fulcro-ring-remote error for" eql)
+                 {:status-code 500
+                  :body        {}
+                  :error       (.getMessage e)}))]
+         ;; Outside the try: app-side exceptions in result processing must not cause a second, synthetic 500.
+         (result-handler response)))
 
      :abort!
      (fn abort! [_ _] nil)
 
      ;; Expose state for test inspection
-     :state state-atom}))
+     :state                                                                                                   state-atom}))
+
+(defn- call-symbol
+  "Returns the mutation symbol of the EQL `element` when it is a call `(sym params)` or a mutation join
+   `{(sym params) query}`; otherwise nil."
+  [element]
+  (let [call (if (and (map? element) (= 1 (count element)))
+               (ffirst element)
+               element)]
+    (when (and (seq? call) (symbol? (first call)))
+      (first call))))
 
 (defn mock-remote
   "Create a remote that returns canned responses.
@@ -412,7 +426,9 @@
 
    When responses is a map, keys can be:
    - A complete EQL query/mutation (exact match)
-   - A mutation symbol (matches any mutation with that symbol)
+   - A mutation symbol (matches a request whose first element is a call of that mutation, with or without a
+     returning join). The value is the whole response body, so a mutation with a returning join needs its
+     result keyed by the mutation symbol, e.g. `{`save {`save {:item/id 1}}}`.
    - :default - Fallback for unmatched requests
 
    When responses is a function:
@@ -439,18 +455,10 @@
                      (or
                        ;; Exact match
                        (get responses eql)
-                       ;; Match by mutation symbol
-                       (when-let [mutation-sym (and (vector? eql)
-                                                 (= 1 (count eql))
-                                                 (list? (first eql))
-                                                 (first (first eql)))]
+                       ;; Match by the mutation symbol of the first element, which is either a call
+                       ;; `(sym params)` or a mutation join `{(sym params) [...]}`
+                       (when-let [mutation-sym (call-symbol (when (vector? eql) (first eql)))]
                          (get responses mutation-sym))
-                       ;; Match by first element symbol (for queries with params)
-                       (when-let [first-sym (and (vector? eql)
-                                              (list? (first eql))
-                                              (symbol? (ffirst eql))
-                                              (ffirst eql))]
-                         (get responses first-sym))
                        ;; Default
                        (get responses :default))))]
     (sync-remote
@@ -504,16 +512,16 @@
                                  :response  result})
                               (result-handler result))]
         ((:transmit! delegate) delegate
-         (assoc send-node
-           :com.fulcrologic.fulcro.algorithms.tx-processing/result-handler
-           wrapped-handler))))
+                               (assoc send-node
+                                 :com.fulcrologic.fulcro.algorithms.tx-processing/result-handler
+                                 wrapped-handler))))
 
     :abort!
     (fn abort! [this abort-id]
       (when-let [abort-fn (:abort! delegate)]
         (abort-fn delegate abort-id)))}
 
-   :recordings record-atom})
+   :recordings                                                                                   record-atom})
 
 (defn failing-remote
   "Create a remote that always fails with the given status code.
@@ -560,10 +568,12 @@
 (defn delayed-remote
   "Create a remote that simulates a delayed response.
 
-   Useful for testing loading states and timeouts.
+   Useful for testing loading states and timeouts. Requests are passed to `delegate` immediately, but the
+   results are held until `deliver-results!` is called. A request issued while results are being delivered
+   (e.g. a `df/load!` from an `ok-action`) is held for the next `deliver-results!`.
 
-   Options:
-   - :delegate - Remote to delegate to (required)
+   `abort!` cancels only the held results whose request has the given abort id, reporting them to the app
+   as aborted (`{::txn/aborted? true}`), like the browser HTTP remote does.
 
    Example:
    ```clojure
@@ -572,22 +582,35 @@
    (loopback-remotes/deliver-results! remote)
    ```"
   [delegate]
-  (let [results (volatile! [])]
+  (let [results (volatile! [])
+        remove! (fn [entry] (vswap! results (fn [rs] (filterv #(not (identical? entry %)) rs))))]
     {:transmit!
-     (fn transmit! [this {:com.fulcrologic.fulcro.algorithms.tx-processing/keys [result-handler]
+     (fn transmit! [this {:com.fulcrologic.fulcro.algorithms.tx-processing/keys [result-handler options]
                           :as                                                   send-node}]
-       (let [result-collector (fn [v] (vswap! results conj [result-handler v]))]
+       (let [abort-id         (or (:com.fulcrologic.fulcro.algorithms.tx-processing/abort-id options)
+                                (:abort-id options))
+             result-collector (fn [v] (vswap! results conj {:abort-id       abort-id
+                                                            :result-handler result-handler
+                                                            :result         v}))]
          ((:transmit! delegate) delegate (assoc send-node :com.fulcrologic.fulcro.algorithms.tx-processing/result-handler result-collector))))
 
-     :deliver! (fn []
-                 (doseq [[result-handler v] @results]
-                   (result-handler v))
-                 (vreset! results []))
+     :deliver!                                                                                                                                 (fn []
+                 ;; Deliver only what was held when delivery started; each entry is removed before its handler
+                 ;; runs, so new requests (and aborts) made by a handler are respected.
+                                                                                                                                                 (doseq [entry @results]
+                                                                                                                                                   (when (some #(identical? entry %) @results)
+                                                                                                                                                     (remove! entry)
+                                                                                                                                                     ((:result-handler entry) (:result entry)))))
 
      :abort!
      (fn abort! [this abort-id]
-       (vreset! results []))}))
+       (doseq [{entry-abort-id :abort-id :as entry} @results]
+         (when (and (some? abort-id) (= abort-id entry-abort-id))
+           (remove! entry)
+           ((:result-handler entry) {:status-text                                              "Cancelled"
+                                     :com.fulcrologic.fulcro.algorithms.tx-processing/aborted? true}))))}))
 
 (defn deliver-results!
-  "Delivers all of the delayed results on a delayed remote synchronously and immediately. In order of original submission."
+  "Delivers all of the delayed results on a delayed remote synchronously and immediately. In order of original submission.
+   Requests issued while delivering are held for the next call."
   [delayed-remote] ((:deliver! delayed-remote)))

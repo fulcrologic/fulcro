@@ -540,13 +540,14 @@
 ;; Label-Based Input Finding
 ;; =============================================================================
 
-(defn find-input-for-label
-  "Find an input element associated with a label matching the pattern.
+(declare find-nth-input-for-label)
 
-   Searches for:
-   1. A container element that has both a label (or element with :label attr)
-      matching the pattern AND an input element
-   2. Returns the input from the smallest (most deeply nested) such container
+(defn find-input-for-label
+  "Find the input element associated with the first label matching the pattern.
+
+   A field is an innermost element that has both a label (or an element with a :label attr) matching
+   the pattern AND an input; this returns the first input of the first such field in document order.
+   Same as `(find-nth-input-for-label tree label-pattern 0)`.
 
    Pattern can be a string, regex, or vector of patterns.
 
@@ -556,17 +557,7 @@
    (find-input-for-label tree #\"(?i)email\")
    ```"
   [tree label-pattern]
-  (let [has-matching-label? (fn [elem]
-                              (or (patterns-match? (:label (element-attrs elem)) label-pattern)
-                                (some #(patterns-match? (element-text %) label-pattern)
-                                  (find-by-tag elem :label))))
-        containers          (find-all tree
-                              (fn [elem]
-                                (and (has-matching-label? elem)
-                                  (seq (find-by-tag elem :input)))))]
-    ;; Take the last (deepest) container since find-all returns parents before children
-    (when-let [container (last containers)]
-      (first (find-by-tag container :input)))))
+  (find-nth-input-for-label tree label-pattern 0))
 
 (defn find-nth-input-for-label
   "Find the nth input (0-indexed) associated with labels matching the pattern.
@@ -583,21 +574,22 @@
                               (or (patterns-match? (:label (element-attrs elem)) label-pattern)
                                 (some #(patterns-match? (element-text %) label-pattern)
                                   (find-by-tag elem :label))))
-        containers          (find-all tree
-                              (fn [elem]
-                                (and (has-matching-label? elem)
-                                  (seq (find-by-tag elem :input)))))
-        ;; Group consecutive containers - we want distinct field groups
-        ;; The deepest container in each subtree has the actual input
-        grouped             (reduce
-                              (fn [acc container]
-                                (let [input (first (find-by-tag container :input))]
-                                  (if (some #(= input (first (find-by-tag % :input))) acc)
-                                    acc
-                                    (conj acc container))))
-                              []
-                              (reverse containers))]
-    (when-let [container (nth (reverse grouped) n nil)]
+        ;; A field is an innermost element holding a matching label and an input: an element that encloses
+        ;; such a field is not itself one (it would resolve to whatever input comes first inside it).
+        fields              (fn fields [node]
+                              (cond
+                                (element? node)
+                                (let [inner (into [] (mapcat fields) (element-children node))]
+                                  (cond
+                                    (seq inner) inner
+                                    (and (has-matching-label? node) (seq (find-by-tag node :input))) [node]
+                                    :else []))
+
+                                (sequential? node)
+                                (into [] (mapcat fields) node)
+
+                                :else []))]
+    (when-let [container (nth (fields tree) n nil)]
       (first (find-by-tag container :input)))))
 
 ;; =============================================================================

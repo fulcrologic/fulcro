@@ -65,6 +65,12 @@
        "Atom collecting all component paths rendered in this frame (for cleanup)."
        nil)
 
+     (def ^:dynamic *render-requested*
+       "Atom bound while a render (and its effects) is in progress. A render requested meanwhile (e.g. by a
+        state setter called from an effect) sets it to true instead of rendering re-entrantly; the renderer
+        renders again once the current render is complete, like React batching updates from effects."
+       nil)
+
      ;; HeadlessRef + get-ref-atom + make-ref are defined just below this do-block (as their own
      ;; reader-conditional form) so babashka can use a deftype variant without clojure.lang.ILookup,
      ;; which SCI's deftype does not support.
@@ -96,15 +102,26 @@
          (swap! *hook-index* inc)
          idx))
 
+     (defn- object-is?
+       "Emulates JavaScript's Object.is on JVM values: strings, numbers, booleans, chars and nil (the JS
+        primitives) compare by value (any NaN is the same as any NaN); everything else by identity."
+       [a b]
+       (cond
+         (identical? a b) true
+         (number? a) (and (number? b)
+                       (or (== a b)
+                         (and (Double/isNaN (double a)) (Double/isNaN (double b)))))
+         (or (string? a) (boolean? a) (char? a)) (= a b)
+         :else false))
+
      (defn- deps-equal?
-       "Compare two dependency arrays like React's areHookInputsEqual.
-        Uses identical? for reference equality."
+       "Compare two dependency arrays like React's areHookInputsEqual (Object.is per entry)."
        [prev-deps next-deps]
        (cond
          (nil? prev-deps) false                             ; First render or no deps
          (nil? next-deps) false                             ; No deps means always run
          (not= (count prev-deps) (count next-deps)) false
-         :else (every? true? (map identical? prev-deps next-deps))))
+         :else (every? true? (map object-is? prev-deps next-deps))))
 
      (defn- get-component-state
        "Get the hook state map for a component at the given path."
@@ -145,6 +162,74 @@
        [app path idx hook-data]
        (when-let [runtime-atom (:com.fulcrologic.fulcro.application/runtime-atom app)]
          (swap! runtime-atom assoc-in [::hook-registry path :hooks idx] hook-data)))
+
+     (declare get-render-callback)
+
+     (defn- request-render!
+       "Ask for a re-render of `app` after a state change: deferred while a render is in progress (see
+        `*render-requested*`), else done now through the app's render callback (if any)."
+       [app]
+       (if *render-requested*
+         (reset! *render-requested* true)
+         (when-let [callback (get-render-callback app)]
+           (callback))))
+
+     (defn- state-updater
+       "A stable fn that updates the state hook at `path`/`idx` of `app` to `(next-value current-value arg)`,
+        bailing out (no update, no render) when the result is Object.is-equal to the current value."
+       [app path idx next-value]
+       (fn [arg]
+         (let [hook    (get-hook-with-app app path idx)
+               current (:value hook)
+               value   (next-value hook current arg)]
+           (when-not (object-is? current value)
+             (set-hook-with-app! app path idx (assoc (get-hook-with-app app path idx) :value value))
+             (request-render! app)))))
+
+     (defn headless-use-state
+       "Headless `use-state`: returns `[value setter]`, with a setter that is stable across renders."
+       [initial-value]
+       (let [app      comp/*app*
+             path     hooks-ctx/*current-path*
+             idx      (advance-hook-index!)
+             existing (get-hook path idx)]
+         (if existing
+           [(:value existing) (:setter existing)]
+           (let [setter (state-updater app path idx (fn [_ current new-val] (if (fn? new-val) (new-val current) new-val)))
+                 v      (if (fn? initial-value) (initial-value) initial-value)]
+             (set-hook! path idx {:type :state :value v :setter setter})
+             [v setter]))))
+
+     (defn headless-use-reducer
+       "Headless `use-reducer`: returns `[state dispatch]`. `dispatch` is stable and applies the reducer of
+        the latest render to the current state; the initial state is `(init initial-arg)` when `init` is given."
+       [reducer initial-arg init]
+       (let [app      comp/*app*
+             path     hooks-ctx/*current-path*
+             idx      (advance-hook-index!)
+             existing (get-hook path idx)]
+         (if existing
+           (do
+             (set-hook! path idx (assoc existing :reducer reducer))
+             [(:value existing) (:setter existing)])
+           (let [dispatch (state-updater app path idx (fn [hook current action] ((:reducer hook) current action)))
+                 v        (if init (init initial-arg) initial-arg)]
+             (set-hook! path idx {:type :reducer :value v :reducer reducer :setter dispatch})
+             [v dispatch]))))
+
+     (defn headless-use-id
+       "Headless `use-id`: an id that is stable for the component's path and hook index, and unique in the app."
+       []
+       (let [path     hooks-ctx/*current-path*
+             idx      (advance-hook-index!)
+             existing (get-hook path idx)]
+         (if existing
+           (:value existing)
+           (let [n  (-> (swap! (:com.fulcrologic.fulcro.application/runtime-atom comp/*app*) update ::id-counter (fnil inc 0))
+                      ::id-counter)
+                 id (str ":r" (Long/toString n 32) ":")]
+             (set-hook! path idx {:type :id :value id})
+             id))))
 
      (defn- get-effect
        "Get the effect at the given index for a component."
@@ -188,13 +273,15 @@
                (prev-destroy)
                (catch Exception e
                  (log/error e "Error running effect cleanup for path" path "idx" idx))))
+           ;; Record the effect (with its deps) before running it, so a render it causes sees it as current
+           (set-effect! path idx {:create create :destroy nil :deps deps})
            ;; Run new effect, capture cleanup fn
            (let [destroy (try
                            (create)
                            (catch Exception e
                              (log/error e "Error running effect for path" path "idx" idx)
                              nil))]
-             (set-effect! path idx {:create create :destroy destroy :deps deps})))
+             (swap-hook-registry! update-in [path :effects idx] assoc :destroy destroy)))
          (reset! *pending-effects* [])))
 
      (defn cleanup-unmounted-components!
@@ -268,26 +355,17 @@
          assoc ::hook-registry {}))
 
      (defn render-with-hooks
-       "Render a component within a rendering context, with full hooks support.
-        Sets up all the hook bindings and executes effects after render.
+       "Calls `render-fn` (a zero-arg fn) inside a hook context for `ctx` (from `make-rendering-context`):
+        it binds the hook bindings with the root path `[]`, then cleans up components not seen and runs
+        the effects collected while `render-fn` ran. Returns the result of `render-fn`.
 
-        `ctx` - A context from `make-rendering-context`
-        `render-fn` - A zero-arg function that performs the render (e.g., calling a factory)
+        It does NOT render components. Calling a factory only creates a component instance, so a
+        `render-fn` like `(fn [] (factory props))` runs no component code and no hooks. Hooks only run
+        here if `render-fn` itself runs hook code at the root path (e.g. a hook-using fn called directly).
 
-        Returns the result of render-fn.
-
-        Example:
-        ```clojure
-        (let [ctx (hooks/make-rendering-context)
-              factory (comp/factory MyComponent)]
-          ;; First render - hooks initialize
-          (hooks/render-with-hooks ctx
-            (fn [] (factory {:id 1 :name \"Test\"})))
-
-          ;; Subsequent renders - hooks persist
-          (hooks/render-with-hooks ctx
-            (fn [] (factory {:id 1 :name \"Updated\"}))))
-        ```"
+        To render a component with working hooks, use `com.fulcrologic.fulcro.headless/render-component`
+        (or `render-component-hiccup`) with the same `ctx`, or `headless/mount-component` for automatic
+        re-render on state changes."
        [ctx render-fn]
        (let [prev-paths (set (keys (get-context-hook-registry ctx)))]
          (binding [comp/*app*               ctx
@@ -336,28 +414,18 @@
 
 #?(:clj
    (defmacro with-rendering-context
-     "Macro for convenient isolated component rendering with hooks support.
-      Executes body within a rendering context with all hooks properly bound.
+     "Executes `body` inside a hook context for `ctx` (see `render-with-hooks`, which this wraps):
+      the hook bindings are established, and effects collected while `body` runs execute afterwards.
 
-      Usage:
+      It does NOT render components: `(ui-my-component {:id 1})` in `body` only creates a component
+      instance, so the component's render and hooks do not run.
+
+      To render a component with working hooks, use `com.fulcrologic.fulcro.headless/render-component`
+      (or `render-component-hiccup`) with a context from `make-rendering-context`, or
+      `headless/mount-component` for automatic re-render on state changes:
       ```clojure
       (let [ctx (hooks/make-rendering-context)]
-        ;; First render
-        (hooks/with-rendering-context [ctx]
-          (ui-my-component {:id 1}))
-
-        ;; Subsequent render with same context - hooks persist
-        (hooks/with-rendering-context [ctx]
-          (ui-my-component {:id 1})))
-      ```
-
-      The context must be created outside with `make-rendering-context` so it can
-      persist across multiple renders (enabling hooks state to accumulate).
-
-      For a single-render test, you can also create the context inline:
-      ```clojure
-      (hooks/with-rendering-context [(hooks/make-rendering-context)]
-        (ui-my-component {:id 1}))
+        (headless/render-component-hiccup ctx (ui-my-component {:id 1})))
       ```"
      [[ctx] & body]
      `(render-with-hooks ~ctx (fn [] ~@body))))
@@ -373,30 +441,8 @@
              ;; Fallback for non-headless CLJ (e.g., macro expansion time)
              (let [v (if (fn? initial-value) (initial-value) initial-value)]
                (to-array [v (fn [_] nil)]))
-             ;; Proper headless hook implementation
-             ;; IMPORTANT: The setter must be stable (same object) across renders,
-             ;; just like React's setState. We store it in the hook on mount.
-             (let [app      comp/*app*
-                   path     hooks-ctx/*current-path*
-                   idx      (advance-hook-index!)
-                   existing (get-hook path idx)]
-               (if existing
-                 ;; Update: return existing state AND the same stable setter
-                 (to-array [(:value existing) (:setter existing)])
-                 ;; Mount: create stable setter and initialize state
-                 (let [;; Create setter once on mount - it captures app, path, idx
-                       setter (fn [new-val]
-                                (let [current-val (:value (get-hook-with-app app path idx))
-                                      resolved    (if (fn? new-val) (new-val current-val) new-val)]
-                                  (set-hook-with-app! app path idx
-                                    (assoc (get-hook-with-app app path idx)
-                                      :value resolved))
-                                  ;; Trigger re-render if a callback is registered
-                                  (when-let [callback (get-render-callback app)]
-                                    (callback))))
-                       v      (if (fn? initial-value) (initial-value) initial-value)]
-                   (set-hook! path idx {:type :state :value v :setter setter})
-                   (to-array [v setter])))))))
+             ;; Headless: state persists across renders, and the setter is stable like React's
+             (to-array (headless-use-state initial-value)))))
 
 (defn use-state
   "A simple wrapper around React/useState. Returns a cljs vector for easy destructuring.
@@ -410,30 +456,8 @@
              ;; Fallback for non-headless CLJ
              (let [v (if (fn? initial-value) (initial-value) initial-value)]
                [v (fn [_] nil)])
-             ;; Proper headless hook implementation
-             ;; IMPORTANT: The setter must be stable (same object) across renders,
-             ;; just like React's setState. We store it in the hook on mount.
-             (let [app      comp/*app*
-                   path     hooks-ctx/*current-path*
-                   idx      (advance-hook-index!)
-                   existing (get-hook path idx)]
-               (if existing
-                 ;; Update: return existing state AND the same stable setter
-                 [(:value existing) (:setter existing)]
-                 ;; Mount: create stable setter and initialize state
-                 (let [;; Create setter once on mount - it captures app, path, idx
-                       setter (fn [new-val]
-                                (let [current-val (:value (get-hook-with-app app path idx))
-                                      resolved    (if (fn? new-val) (new-val current-val) new-val)]
-                                  (set-hook-with-app! app path idx
-                                    (assoc (get-hook-with-app app path idx)
-                                      :value resolved))
-                                  ;; Trigger re-render if a callback is registered
-                                  (when-let [callback (get-render-callback app)]
-                                    (callback))))
-                       v      (if (fn? initial-value) (initial-value) initial-value)]
-                   (set-hook! path idx {:type :state :value v :setter setter})
-                   [v setter]))))))
+             ;; Headless: state persists across renders, and the setter is stable like React's
+             (headless-use-state initial-value))))
 
 (defn useEffect
   "A CLJC wrapper around js/React.useEffect that does NO conversion of
@@ -503,10 +527,14 @@
   React docs: https://reactjs.org/docs/hooks-reference.html#usecontext"
   ([reducer initial-arg]
    #?(:cljs (into-array (react/useReducer reducer initial-arg))
-      :clj  [initial-arg (fn [_] nil)]))
+      :clj  (if (hooks-enabled?)
+              (headless-use-reducer reducer initial-arg nil)
+              [initial-arg (fn [_] nil)])))
   ([reducer initial-arg init]
    #?(:cljs (into-array (react/useReducer reducer initial-arg init))
-      :clj  [(if init (init initial-arg) initial-arg) (fn [_] nil)])))
+      :clj  (if (hooks-enabled?)
+              (headless-use-reducer reducer initial-arg init)
+              [(if init (init initial-arg) initial-arg) (fn [_] nil)]))))
 
 (defn use-callback
   "A simple wrapper around React/useCallback. Converts args to js array before send.
@@ -686,7 +714,9 @@
   React docs: https://reactjs.org/docs/hooks-reference.html#useid"
   []
   #?(:cljs (react/useId)
-     :clj  (str ":r" (hash (java.util.UUID/randomUUID)) ":")))
+     :clj  (if (hooks-enabled?)
+             (headless-use-id)
+             (str ":r" (hash (java.util.UUID/randomUUID)) ":"))))
 
 (defn use-sync-external-store
   "A simple wrapper around React/useSyncExternalStore.

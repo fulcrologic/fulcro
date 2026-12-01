@@ -67,3 +67,9 @@ Main namespaces:
 
 - **`http_remote.cljs`** - Standard HTTP remote for browser environments
 - **`mock_server_remote.cljs`** - Mock server for browser that emulates a server.
+
+## Commit Messages
+
+- Format: one short summary sentence, a blank line, then a bullet list of specific, high-level (changelog-like) items.
+- No AI attribution of any kind: no `Co-Authored-By: Claude ...` trailer, no "with Claude" / "Generated with Claude Code".
+- Squash work-in-progress commits so each unit of work lands as one commit.
